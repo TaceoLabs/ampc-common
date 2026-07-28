@@ -28,7 +28,6 @@ use rustls::{
     version::TLS13,
     ClientConfig, ServerConfig,
 };
-use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_MPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,9 +203,7 @@ pub async fn build_network_handle_with_timeout(
                 let private_key_pem = tls
                     .private_key_pem
                     .as_ref()
-                    .ok_or(eyre::eyre!("Private key is required for TLS"))?
-                    .expose_secret()
-                    .to_string();
+                    .ok_or(eyre::eyre!("Private key is required for TLS"))?;
 
                 let listener = TlsServer::new_with_builder(
                     my_addr,
@@ -221,7 +218,7 @@ pub async fn build_network_handle_with_timeout(
                 let connector = TlsClient::new_with_builder(
                     TlsClientConfig::MutualPem {
                         root_certs_pem: root_certs,
-                        key_pem: private_key_pem,
+                        key_pem: private_key_pem.clone(),
                         cert_pem: leaf_cert.clone(),
                     },
                     client_builder,
