@@ -633,7 +633,7 @@ async fn test_server_only_connection_with_mutual_tls_pem() -> Result<()> {
         to_inaddr_any(addr),
         TlsServerConfig::MutualPem {
             root_certs_pem: certs.root_certs_pem(),
-            key_pem: certs.server_key_pem.clone(),
+            key_pem: certs.server_key_pem.clone().into(),
             cert_pem: certs.server_cert_pem.clone(),
         },
     )
@@ -668,7 +668,7 @@ async fn test_server_only_connection_with_mutual_tls_pem() -> Result<()> {
     let client = Arc::new(
         TlsClient::new(TlsClientConfig::MutualPem {
             root_certs_pem: certs.root_certs_pem(),
-            key_pem: certs.client_key_pem.clone(),
+            key_pem: certs.client_key_pem.clone().into(),
             cert_pem: certs.client_cert_pem.clone(),
         })
         .await?,

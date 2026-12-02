@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::execution::scheduler::parallelize;
-use crate::network::tcp::{RuntimeTlsConfig, TlsConfig};
+use crate::network::tcp::{RuntimeTlsConfig, TlsConfig, TlsSource};
 use crate::{
     execution::{
         player::{Identity, Role, RoleAssignment},
@@ -331,29 +331,31 @@ fn build_runtime_tls_config(
     if root_certs.len() != peers.len() {
         bail!("mismatch between root certs and peer ids");
     }
-    for (peer_id, root_cert_path) in peers.iter().zip(root_certs.into_iter()) {
-        match CertificateDer::pem_file_iter(&root_cert_path) {
+    for (peer_id, root_cert) in peers.iter().zip(root_certs.into_iter()) {
+        // root certs are paths or inline PEM contents, depending on `source`
+        let first_cert = match tls_cfg.source {
+            TlsSource::File => CertificateDer::pem_file_iter(&root_cert).map(|mut it| it.next()),
+            TlsSource::Pem => Ok(CertificateDer::pem_slice_iter(root_cert.as_bytes()).next()),
+        };
+        match first_cert {
             Err(e) => {
                 let err_msg = format!("failed to open cert file for peer {}: {}", peer_id, e);
                 tracing::error!("{}", err_msg);
                 cert_load_errors.push(err_msg);
             }
-            Ok(mut iter) => match iter.next() {
-                None => {
-                    let err_msg =
-                        format!("cert file for peer {} contains no certificates", peer_id);
-                    tracing::error!("{}", err_msg);
-                    cert_load_errors.push(err_msg);
-                }
-                Some(Err(e)) => {
-                    let err_msg = format!("failed to parse cert for peer {}: {}", peer_id, e);
-                    tracing::error!("{}", err_msg);
-                    cert_load_errors.push(err_msg);
-                }
-                Some(Ok(cert)) => {
-                    peer_certs.insert(peer_id.clone(), cert.as_ref().to_vec());
-                }
-            },
+            Ok(None) => {
+                let err_msg = format!("cert file for peer {} contains no certificates", peer_id);
+                tracing::error!("{}", err_msg);
+                cert_load_errors.push(err_msg);
+            }
+            Ok(Some(Err(e))) => {
+                let err_msg = format!("failed to parse cert for peer {}: {}", peer_id, e);
+                tracing::error!("{}", err_msg);
+                cert_load_errors.push(err_msg);
+            }
+            Ok(Some(Ok(cert))) => {
+                peer_certs.insert(peer_id.clone(), cert.as_ref().to_vec());
+            }
         }
     }
 
