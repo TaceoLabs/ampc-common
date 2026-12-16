@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
 use tokio_rustls::rustls::{
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, UnixTime},
     server::WebPkiClientVerifier,
     RootCertStore,
@@ -91,7 +92,11 @@ pub async fn accept_loop<T: NetworkConnection, S: Server<Output = T>>(
                                 stream
                                     .maybe_tls_cert_chain()
                                     .map(|chain| {
-                                        is_chain_anchored_to_root(&chain, expected_root.as_slice())
+                                        is_chain_anchored_to_root(
+                                            &chain,
+                                            expected_root,
+                                            listener.crypto_provider(),
+                                        )
                                     })
                                     .unwrap_or(false)
                             })
@@ -133,7 +138,11 @@ pub async fn accept_loop<T: NetworkConnection, S: Server<Output = T>>(
 /// compare cert bytes; instead we ask `WebPkiClientVerifier` to validate the
 /// presented chain against the expected root, which also allows the peer to
 /// rotate its leaf cert while the root CA remains stable.
-fn is_chain_anchored_to_root(cert_chain: &[Vec<u8>], expected_root_der: &[u8]) -> bool {
+fn is_chain_anchored_to_root(
+    cert_chain: &[Vec<u8>],
+    expected_root_der: &[u8],
+    provider: Option<Arc<CryptoProvider>>,
+) -> bool {
     let mut root_store = RootCertStore::empty();
     if root_store
         .add(CertificateDer::from(expected_root_der.to_vec()))
@@ -142,7 +151,12 @@ fn is_chain_anchored_to_root(cert_chain: &[Vec<u8>], expected_root_der: &[u8]) -
         tracing::debug!("failed to add expected root cert to root store");
         return false;
     }
-    let verifier = match WebPkiClientVerifier::builder(Arc::new(root_store)).build() {
+    let roots = Arc::new(root_store);
+    let builder = match provider {
+        Some(provider) => WebPkiClientVerifier::builder_with_provider(roots, provider),
+        None => WebPkiClientVerifier::builder(roots),
+    };
+    let verifier = match builder.build() {
         Ok(v) => v,
         Err(e) => {
             tracing::debug!("failed to build WebPkiClientVerifier: {e}");

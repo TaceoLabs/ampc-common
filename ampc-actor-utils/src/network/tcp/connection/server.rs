@@ -8,6 +8,7 @@ use secrecy::ExposeSecret;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::{
+    crypto::CryptoProvider,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
     ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier,
@@ -190,6 +191,9 @@ impl Server for TlsServer {
             .map_err(|e| ConnectError::TcpConfigFailed(e.to_string()))?;
         let tls_stream = self.tls_acceptor.accept(tcp_stream).await?;
         Ok((peer_addr, TlsStreamConn(TlsStream::Server(tls_stream))))
+    }
+    fn crypto_provider(&self) -> Option<Arc<CryptoProvider>> {
+        Some(self.tls_acceptor.config().crypto_provider().clone())
     }
     fn tls_mode(&self) -> TlsMode {
         self.tls_mode
