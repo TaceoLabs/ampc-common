@@ -8,9 +8,10 @@ use secrecy::ExposeSecret;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::{
+    crypto::CryptoProvider,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
-    RootCertStore, ServerConfig,
+    ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier,
 };
 use tokio_rustls::{TlsAcceptor, TlsStream};
 
@@ -26,6 +27,14 @@ pub struct TcpServer {
 
 impl TlsServer {
     pub async fn new(own_addr: SocketAddr, cfg: TlsServerConfig) -> Result<Self, SetupError> {
+        Self::new_with_builder(own_addr, cfg, ServerConfig::builder()).await
+    }
+
+    pub(crate) async fn new_with_builder(
+        own_addr: SocketAddr,
+        cfg: TlsServerConfig,
+        builder: ConfigBuilder<ServerConfig, WantsVerifier>,
+    ) -> Result<Self, SetupError> {
         let tls_mode = match &cfg {
             TlsServerConfig::ServerOnly { .. } | TlsServerConfig::ServerOnlyPem { .. } => {
                 TlsMode::ServerOnly
@@ -49,7 +58,7 @@ impl TlsServer {
                     .map_err(|e| TlsError::PrivateKeyError(e.to_string()))
                     .map_err(SetupError::from)?;
 
-                ServerConfig::builder()
+                builder
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -86,12 +95,14 @@ impl TlsServer {
                             .map_err(SetupError::from)?;
                     }
                 }
-                let client_verifier =
-                    WebPkiClientVerifier::builder(<Arc<RootCertStore>>::from(root_cert_store))
-                        .build()
-                        .map_err(|e| TlsError::ConfigError(e.to_string()))
-                        .map_err(SetupError::from)?;
-                ServerConfig::builder()
+                let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                    <Arc<RootCertStore>>::from(root_cert_store),
+                    builder.crypto_provider().clone(),
+                )
+                .build()
+                .map_err(|e| TlsError::ConfigError(e.to_string()))
+                .map_err(SetupError::from)?;
+                builder
                     .with_client_cert_verifier(client_verifier)
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -106,7 +117,7 @@ impl TlsServer {
                     .map_err(|e| TlsError::PrivateKeyError(e.to_string()))
                     .map_err(SetupError::from)?;
 
-                ServerConfig::builder()
+                builder
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -137,12 +148,14 @@ impl TlsServer {
                             .map_err(SetupError::from)?;
                     }
                 }
-                let client_verifier =
-                    WebPkiClientVerifier::builder(<Arc<RootCertStore>>::from(root_cert_store))
-                        .build()
-                        .map_err(|e| TlsError::ConfigError(e.to_string()))
-                        .map_err(SetupError::from)?;
-                ServerConfig::builder()
+                let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                    <Arc<RootCertStore>>::from(root_cert_store),
+                    builder.crypto_provider().clone(),
+                )
+                .build()
+                .map_err(|e| TlsError::ConfigError(e.to_string()))
+                .map_err(SetupError::from)?;
+                builder
                     .with_client_cert_verifier(client_verifier)
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -178,6 +191,9 @@ impl Server for TlsServer {
             .map_err(|e| ConnectError::TcpConfigFailed(e.to_string()))?;
         let tls_stream = self.tls_acceptor.accept(tcp_stream).await?;
         Ok((peer_addr, TlsStreamConn(TlsStream::Server(tls_stream))))
+    }
+    fn crypto_provider(&self) -> Option<Arc<CryptoProvider>> {
+        Some(self.tls_acceptor.config().crypto_provider().clone())
     }
     fn tls_mode(&self) -> TlsMode {
         self.tls_mode

@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use eyre::Result;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::Error as RustlsError;
+use tokio_rustls::rustls::{crypto::CryptoProvider, Error as RustlsError};
 use tokio_rustls::TlsStream;
 
 pub trait MaybeHasTlsCert {
@@ -45,6 +46,10 @@ pub enum TlsMode {
 pub trait Server: Send {
     type Output: NetworkConnection;
     async fn accept(&self) -> Result<(SocketAddr, Self::Output), ConnectError>;
+    /// Provider used to verify the peer chain against its claimed identity.
+    fn crypto_provider(&self) -> Option<Arc<CryptoProvider>> {
+        None
+    }
     fn tls_mode(&self) -> TlsMode {
         TlsMode::None
     }

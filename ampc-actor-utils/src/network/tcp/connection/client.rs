@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
-    ClientConfig, RootCertStore,
+    ClientConfig, ConfigBuilder, RootCertStore, WantsVerifier,
 };
 use tokio_rustls::{TlsConnector, TlsStream};
 
@@ -23,6 +23,13 @@ pub struct TcpClient {}
 
 impl TlsClient {
     pub async fn new(cfg: TlsClientConfig) -> Result<Self, TlsError> {
+        Self::new_with_builder(cfg, ClientConfig::builder()).await
+    }
+
+    pub(crate) async fn new_with_builder(
+        cfg: TlsClientConfig,
+        builder: ConfigBuilder<ClientConfig, WantsVerifier>,
+    ) -> Result<Self, TlsError> {
         let mut roots = RootCertStore::empty();
         let client_config = match cfg {
             TlsClientConfig::ServerOnly { root_certs } => {
@@ -36,9 +43,7 @@ impl TlsClient {
                             .map_err(|e| TlsError::CertificateValidation(e.to_string()))?;
                     }
                 }
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+                builder.with_root_certificates(roots).with_no_client_auth()
             }
             TlsClientConfig::Mutual {
                 root_certs,
@@ -61,7 +66,7 @@ impl TlsClient {
                     .map_err(|e| TlsError::CertificateError(e.to_string()))?;
                 let key = PrivateKeyDer::from_pem_file(&key_file)
                     .map_err(|e| TlsError::PrivateKeyError(e.to_string()))?;
-                ClientConfig::builder()
+                builder
                     .with_root_certificates(roots)
                     .with_client_auth_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))?
@@ -75,9 +80,7 @@ impl TlsClient {
                             .map_err(|e| TlsError::CertificateValidation(e.to_string()))?;
                     }
                 }
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+                builder.with_root_certificates(roots).with_no_client_auth()
             }
             TlsClientConfig::MutualPem {
                 root_certs_pem,
@@ -97,7 +100,7 @@ impl TlsClient {
                     .map_err(|e| TlsError::CertificateError(e.to_string()))?;
                 let key = PrivateKeyDer::from_pem_slice(key_pem.expose_secret().as_bytes())
                     .map_err(|e| TlsError::PrivateKeyError(e.to_string()))?;
-                ClientConfig::builder()
+                builder
                     .with_root_certificates(roots)
                     .with_client_auth_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))?
