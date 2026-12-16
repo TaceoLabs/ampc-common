@@ -24,7 +24,10 @@ use async_trait::async_trait;
 use eyre::Result;
 use itertools::izip;
 use rustls::{
-    crypto::aws_lc_rs::{self, kx_group::MLKEM1024},
+    crypto::{
+        aws_lc_rs::{self, kx_group::MLKEM1024},
+        CryptoProvider,
+    },
     version::TLS13,
     ClientConfig, ServerConfig,
 };
@@ -94,7 +97,48 @@ pub async fn build_network_handle_with_timeout(
     shutdown_ct: CancellationToken,
     timeout_duration: Duration,
 ) -> Result<Box<dyn NetworkHandle>> {
-    tcp::init_rustls_crypto_provider();
+    build_network_handle_inner(args, shutdown_ct, timeout_duration, None).await
+}
+
+/// Like [`build_network_handle`], but every inbound and outbound MPC TLS
+/// connection uses the caller-supplied rustls `provider` and is restricted to
+/// **TLS 1.3 only**. The provider fully determines the cryptographic policy
+/// (e.g. key-exchange groups, cipher suites); ampc-common adds only the
+/// TLS 1.3 requirement.
+///
+/// Peers must share a key-exchange group. The default MPC constructors offer
+/// only ML-KEM-1024, so a provider without it (e.g. one restricted to
+/// X25519MLKEM768) cannot connect to peers built with those constructors.
+///
+/// `args.tls` must be `Some`: this constructor never falls back to plaintext
+/// and returns an error otherwise. It also errors if `provider` has no
+/// TLS 1.3 cipher suites.
+pub async fn build_network_handle_with_tls_provider(
+    args: NetworkHandleArgs,
+    shutdown_ct: CancellationToken,
+    provider: Arc<CryptoProvider>,
+) -> Result<Box<dyn NetworkHandle>> {
+    build_network_handle_inner(args, shutdown_ct, DEFAULT_MPC_TIMEOUT, Some(provider)).await
+}
+
+/// With `tls_provider`, TLS connections use that provider restricted to
+/// TLS 1.3; without it, the default AMPC policy (TLS 1.3, ML-KEM-1024 only)
+/// is used.
+async fn build_network_handle_inner(
+    args: NetworkHandleArgs,
+    shutdown_ct: CancellationToken,
+    timeout_duration: Duration,
+    tls_provider: Option<Arc<CryptoProvider>>,
+) -> Result<Box<dyn NetworkHandle>> {
+    if tls_provider.is_some() && args.tls.is_none() {
+        eyre::bail!("a TLS crypto provider was supplied but TLS is not configured");
+    }
+
+    // The explicit-provider path never relies on rustls' process-wide
+    // default, so leave choosing (or not choosing) one to the application.
+    if tls_provider.is_none() {
+        tcp::init_rustls_crypto_provider();
+    }
 
     let identities = match args.addresses.len() {
         3 => generate_local_identities(),
@@ -150,7 +194,7 @@ pub async fn build_network_handle_with_timeout(
             tls,
         );
 
-        let root_certs = tls.clone().root_certs;
+        let root_certs = tls.root_certs.clone();
 
         tracing::info!("Running in full app TLS mode.");
 
@@ -159,74 +203,62 @@ pub async fn build_network_handle_with_timeout(
             .as_ref()
             .ok_or(eyre::eyre!("Leaf certificate is required for TLS"))?;
 
-        let mut provider = aws_lc_rs::default_provider();
-        provider.kx_groups = vec![MLKEM1024];
-        let provider = Arc::new(provider);
-        let server_builder = ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&TLS13])?;
-        let client_builder =
-            ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&TLS13])?;
-
         // `source` selects whether the key material is a file path
         // (`private_key`, the original, default behavior) or inline PEM
         // content (`private_key_pem`, e.g. sourced from a secret manager /
         // env var, which have no filesystem representation).
-        let (listener, connector) = match tls.source {
+        let (server_config, client_config) = match tls.source {
             TlsSource::File => {
                 let private_key = tls
                     .private_key
                     .as_ref()
                     .ok_or(eyre::eyre!("Private key is required for TLS"))?;
-
-                let listener = TlsServer::new_with_builder(
-                    my_addr,
+                (
                     TlsServerConfig::Mutual {
                         root_certs: root_certs.clone(),
                         key_file: private_key.clone(),
                         cert_file: leaf_cert.clone(),
                     },
-                    server_builder,
-                )
-                .await?;
-                let connector = TlsClient::new_with_builder(
                     TlsClientConfig::Mutual {
                         root_certs,
                         key_file: private_key.clone(),
                         cert_file: leaf_cert.clone(),
                     },
-                    client_builder,
                 )
-                .await?;
-                (listener, connector)
             }
             TlsSource::Pem => {
                 let private_key_pem = tls
                     .private_key_pem
                     .as_ref()
                     .ok_or(eyre::eyre!("Private key is required for TLS"))?;
-
-                let listener = TlsServer::new_with_builder(
-                    my_addr,
+                (
                     TlsServerConfig::MutualPem {
                         root_certs_pem: root_certs.clone(),
                         key_pem: private_key_pem.clone(),
                         cert_pem: leaf_cert.clone(),
                     },
-                    server_builder,
-                )
-                .await?;
-                let connector = TlsClient::new_with_builder(
                     TlsClientConfig::MutualPem {
                         root_certs_pem: root_certs,
                         key_pem: private_key_pem.clone(),
                         cert_pem: leaf_cert.clone(),
                     },
-                    client_builder,
                 )
-                .await?;
-                (listener, connector)
             }
         };
+
+        // Without a caller-supplied provider, keep the default AMPC policy:
+        // TLS 1.3 with ML-KEM-1024 as the only key-exchange group.
+        let provider = tls_provider.unwrap_or_else(|| {
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![MLKEM1024];
+            Arc::new(provider)
+        });
+        let server_builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&TLS13])?;
+        let client_builder =
+            ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&TLS13])?;
+        let listener = TlsServer::new_with_builder(my_addr, server_config, server_builder).await?;
+        let connector = TlsClient::new_with_builder(client_config, client_builder).await?;
         build_network_handle!(listener, connector, args.tls.clone())
     } else {
         tracing::info!(
