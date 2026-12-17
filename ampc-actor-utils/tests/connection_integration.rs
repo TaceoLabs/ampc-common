@@ -1,14 +1,17 @@
 use ampc_actor_utils::{
     execution::player::Identity,
-    network::tcp::{
-        connection::{
-            accept_loop,
-            client::{TcpClient, TlsClient},
-            server::{TcpServer, TlsServer},
-            ConnectionRequest,
+    network::{
+        mpc::{build_network_handle, build_network_handle_with_tls_provider, NetworkHandleArgs},
+        tcp::{
+            connection::{
+                accept_loop,
+                client::{TcpClient, TlsClient},
+                server::{TcpServer, TlsServer},
+                ConnectionRequest,
+            },
+            to_inaddr_any, ConnectionConfig, ConnectionId, Peer, TcpStreamConn, TlsClientConfig,
+            TlsConfig, TlsServerConfig, TlsSource, TlsStreamConn,
         },
-        to_inaddr_any, ConnectionConfig, ConnectionId, Peer, TcpStreamConn, TlsClientConfig,
-        TlsServerConfig, TlsStreamConn,
     },
 };
 use eyre::Result;
@@ -21,13 +24,579 @@ use std::io::Write;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::{timeout, Duration},
 };
-use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+use tokio_rustls::{
+    rustls::{
+        crypto::{
+            aws_lc_rs::{
+                self,
+                kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+            },
+            CryptoProvider, SupportedKxGroup,
+        },
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        server::WebPkiClientVerifier,
+        version::{TLS12, TLS13},
+        AlertDescription, ClientConfig, Error as RustlsError, NamedGroup, PeerIncompatible,
+        ProtocolVersion, RootCertStore, ServerConfig, SupportedProtocolVersion,
+    },
+    TlsAcceptor, TlsConnector, TlsStream,
+};
 use tokio_util::sync::CancellationToken;
 use tracing_test::traced_test;
+
+#[tokio::test]
+async fn tls_provider_rejects_missing_tls_config() -> Result<()> {
+    let setup = cert_utils::get_client_server_setup().await?;
+    let addresses = vec![setup.addr.to_string(); 3];
+    let result = build_network_handle_with_tls_provider(
+        mpc_args(0, addresses.clone(), addresses, None),
+        CancellationToken::new(),
+        hybrid_provider(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "explicit-provider constructor ran without TLS"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_provider_does_not_install_a_default() -> Result<()> {
+    const CHILD_ENV: &str = "AMPC_TEST_CHECK_NO_DEFAULT_PROVIDER";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // rustls installs its default once per process. Isolate it from other tests.
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tls_provider_does_not_install_a_default"])
+            .env(CHILD_ENV, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    assert!(CryptoProvider::get_default().is_none());
+    let certs = cert_utils::generate_certificates()?;
+    let addresses = vec!["127.0.0.1:0".to_string(); 3];
+    let shutdown = CancellationToken::new();
+    let _shutdown_guard = shutdown.clone().drop_guard();
+    let _handle = build_network_handle_with_tls_provider(
+        mpc_args(
+            0,
+            addresses.clone(),
+            addresses,
+            Some(mpc_peer_tls_config(TlsSource::Pem, &certs)),
+        ),
+        shutdown,
+        hybrid_provider(),
+    )
+    .await?;
+    assert!(CryptoProvider::get_default().is_none());
+    Ok(())
+}
+
+#[test]
+fn tls_provider_verifies_peer_identity_without_default_algorithms() -> Result<()> {
+    // rustls installs its default once per process. Isolate it from other tests.
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "tls_provider_hybrid_peers_connect"])
+        .env("AMPC_TEST_DISABLE_DEFAULT_CERT_ALGORITHMS", "1")
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_provider_hybrid_peers_connect() -> Result<()> {
+    if std::env::var_os("AMPC_TEST_DISABLE_DEFAULT_CERT_ALGORITHMS").is_some() {
+        let mut default = aws_lc_rs::default_provider();
+        default.signature_verification_algorithms.all = &[];
+        default.install_default().unwrap();
+    }
+    for source in [TlsSource::File, TlsSource::Pem] {
+        let certs = cert_utils::generate_certificates()?;
+        let ports: Vec<u16> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .iter()
+            .map(|l| l.local_addr().map(|a| a.port()))
+            .collect::<std::io::Result<_>>()?;
+        let addresses: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        let outbound: Vec<String> = ports.iter().map(|p| format!("localhost:{p}")).collect();
+        let shutdown = CancellationToken::new();
+        let _shutdown_guard = shutdown.clone().drop_guard();
+
+        let mut handles = Vec::new();
+        for party in 0..3 {
+            handles.push(
+                build_network_handle_with_tls_provider(
+                    mpc_args(
+                        party,
+                        addresses.clone(),
+                        outbound.clone(),
+                        Some(mpc_peer_tls_config(source, &certs)),
+                    ),
+                    shutdown.clone(),
+                    hybrid_provider(),
+                )
+                .await?,
+            );
+        }
+        let sessions = timeout(
+            Duration::from_secs(20),
+            futures::future::try_join_all(handles.iter_mut().map(|h| h.make_network_sessions())),
+        )
+        .await??;
+        assert_eq!(sessions.len(), 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_provider_listener_rejects_classical_and_tls12_clients() -> Result<()> {
+    for source in [TlsSource::File, TlsSource::Pem] {
+        let setup = cert_utils::get_client_server_setup().await?;
+        let shutdown = CancellationToken::new();
+        let _shutdown_guard = shutdown.clone().drop_guard();
+        let addresses = vec![setup.addr.to_string(); 3];
+        let _handle = build_network_handle_with_tls_provider(
+            mpc_args(
+                0,
+                addresses.clone(),
+                addresses,
+                Some(mpc_peer_tls_config(source, &setup.certs)),
+            ),
+            shutdown,
+            hybrid_provider(),
+        )
+        .await?;
+
+        let ok = raw_client_handshake(setup.addr, &setup.certs, &TLS13, Some(X25519MLKEM768))
+            .await?
+            .expect("hybrid-only client was rejected");
+        assert_eq!(ok, (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768));
+
+        for (version, group, alert) in [
+            (&TLS13, Some(X25519), AlertDescription::HandshakeFailure),
+            (&TLS13, Some(SECP256R1), AlertDescription::HandshakeFailure),
+            (&TLS13, Some(SECP384R1), AlertDescription::HandshakeFailure),
+            (&TLS12, None, AlertDescription::ProtocolVersion),
+        ] {
+            let err = raw_client_handshake(setup.addr, &setup.certs, version, group)
+                .await?
+                .expect_err("restricted MPC listener accepted a disallowed client");
+            assert_eq!(err, RustlsError::AlertReceived(alert));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_provider_connector_rejects_classical_and_tls12_servers() -> Result<()> {
+    for source in [TlsSource::File, TlsSource::Pem] {
+        // Positive control: the fake server itself is usable by the connector.
+        let ok = dial_fake_peer(source, true, &TLS13, Some(X25519MLKEM768)).await?;
+        assert_eq!(
+            ok,
+            Ok((ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768))
+        );
+
+        let err = dial_fake_peer(source, true, &TLS13, Some(X25519)).await?;
+        assert_eq!(
+            err,
+            Err(RustlsError::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            ))
+        );
+
+        let err = dial_fake_peer(source, true, &TLS12, None).await?;
+        assert_eq!(
+            err,
+            Err(RustlsError::PeerIncompatible(
+                PeerIncompatible::Tls12NotOfferedOrEnabled
+            ))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_handle_permits_classical_tls() -> Result<()> {
+    for source in [TlsSource::File, TlsSource::Pem] {
+        // Inbound: the default listener accepts classical TLS 1.3 and TLS 1.2.
+        let setup = cert_utils::get_client_server_setup().await?;
+        let shutdown = CancellationToken::new();
+        let _shutdown_guard = shutdown.clone().drop_guard();
+        let addresses = vec![setup.addr.to_string(); 3];
+        let _handle = build_network_handle(
+            mpc_args(
+                0,
+                addresses.clone(),
+                addresses,
+                Some(mpc_peer_tls_config(source, &setup.certs)),
+            ),
+            shutdown,
+        )
+        .await?;
+        let ok = raw_client_handshake(setup.addr, &setup.certs, &TLS13, Some(X25519))
+            .await?
+            .expect("default listener rejected classical TLS 1.3");
+        assert_eq!(ok, (ProtocolVersion::TLSv1_3, NamedGroup::X25519));
+        let ok = raw_client_handshake(setup.addr, &setup.certs, &TLS12, Some(X25519))
+            .await?
+            .expect("default listener rejected classical TLS 1.2");
+        assert_eq!(ok, (ProtocolVersion::TLSv1_2, NamedGroup::X25519));
+
+        // Outbound: the default connector reaches a classical-only server.
+        let ok = dial_fake_peer(source, false, &TLS13, Some(X25519)).await?;
+        assert_eq!(ok, Ok((ProtocolVersion::TLSv1_3, NamedGroup::X25519)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_provider_rejects_provider_without_tls13_suites() -> Result<()> {
+    let setup = cert_utils::get_client_server_setup().await?;
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .retain(|suite| suite.version().version == ProtocolVersion::TLSv1_2);
+    assert!(!provider.cipher_suites.is_empty());
+    let addresses = vec![setup.addr.to_string(); 3];
+    let result = build_network_handle_with_tls_provider(
+        mpc_args(
+            0,
+            addresses.clone(),
+            addresses,
+            Some(mpc_peer_tls_config(TlsSource::Pem, &setup.certs)),
+        ),
+        CancellationToken::new(),
+        Arc::new(provider),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "accepted a provider without TLS 1.3 suites"
+    );
+    Ok(())
+}
+
+/// Each party has its own CA. A party presenting a valid certificate from
+/// charlie's CA while claiming to be bob passes the TLS handshake (all CAs are
+/// trusted) but must be rejected by peer identity validation.
+// current_thread: the log capture below is a thread-local subscriber, and the
+// MPC handles' spawned tasks must run on this thread to be captured.
+#[tokio::test(flavor = "current_thread")]
+async fn tls_provider_rejects_peer_claiming_another_identity() -> Result<()> {
+    let logs = LogCapture::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    ampc_actor_utils::network::tcp::init_rustls_crypto_provider();
+
+    for source in [TlsSource::File, TlsSource::Pem] {
+        let cas = [
+            cert_utils::generate_certificates()?,
+            cert_utils::generate_certificates()?,
+            cert_utils::generate_certificates()?,
+        ];
+        let roots = [&cas[0], &cas[1], &cas[2]];
+
+        // Positive control: each party presents its own certificate.
+        let honest = [&cas[0], &cas[1], &cas[2]];
+        let sessions = timeout(
+            Duration::from_secs(20),
+            run_three_parties(source, honest, roots),
+        )
+        .await??;
+        assert!(sessions.is_ok(), "honest parties failed: {sessions:?}");
+        assert!(!logs.contains("not anchored to the expected root CA"));
+
+        // Bob presents charlie's (valid, trusted) certificate.
+        let impostor = [&cas[0], &cas[2], &cas[2]];
+        let sessions = timeout(
+            Duration::from_secs(20),
+            run_three_parties(source, impostor, roots),
+        )
+        .await?;
+        assert!(
+            !matches!(sessions, Ok(Ok(_))),
+            "parties connected despite bob presenting charlie's certificate"
+        );
+        assert!(
+            logs.lines()
+                .iter()
+                .any(|line| line.contains("not anchored to the expected root CA")
+                    && line.contains("bob")),
+            "no identity rejection logged for bob: {:?}",
+            logs.lines()
+        );
+        logs.clear();
+    }
+    Ok(())
+}
+
+/// Builds three parties with the hybrid provider, party `i` presenting
+/// `leaves[i]` and trusting `roots[j]` as party `j`'s CA, and makes sessions
+/// on all of them. The outer result is setup failure; the inner one is
+/// session establishment.
+async fn run_three_parties(
+    source: TlsSource,
+    leaves: [&cert_utils::CertificateBundle; 3],
+    roots: [&cert_utils::CertificateBundle; 3],
+) -> Result<std::result::Result<(), String>> {
+    let ports: Vec<u16> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.port()))
+        .collect::<std::io::Result<_>>()?;
+    let addresses: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let outbound: Vec<String> = ports.iter().map(|p| format!("localhost:{p}")).collect();
+    let shutdown = CancellationToken::new();
+    let _shutdown_guard = shutdown.clone().drop_guard();
+    let mut handles = Vec::new();
+    for (party, leaf) in leaves.into_iter().enumerate() {
+        handles.push(
+            build_network_handle_with_tls_provider(
+                mpc_args(
+                    party,
+                    addresses.clone(),
+                    outbound.clone(),
+                    Some(party_tls_config(source, leaf, roots)),
+                ),
+                shutdown.clone(),
+                hybrid_provider(),
+            )
+            .await?,
+        );
+    }
+    let result =
+        futures::future::try_join_all(handles.iter_mut().map(|h| h.make_network_sessions())).await;
+    Ok(result.map(|_| ()).map_err(|e| e.to_string()))
+}
+
+/// Shared in-memory sink for `tracing` output.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+    fn contains(&self, needle: &str) -> bool {
+        self.lines().iter().any(|line| line.contains(needle))
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+type HandshakeOutcome = std::result::Result<(ProtocolVersion, NamedGroup), RustlsError>;
+
+/// The policy a caller such as boop-service supplies: AWS-LC restricted to
+/// the hybrid X25519MLKEM768 key exchange.
+fn hybrid_provider() -> Arc<CryptoProvider> {
+    Arc::new(provider_with_group(Some(X25519MLKEM768)))
+}
+
+/// AWS-LC default provider, optionally restricted to a single kx group.
+fn provider_with_group(group: Option<&'static dyn SupportedKxGroup>) -> CryptoProvider {
+    let mut provider = aws_lc_rs::default_provider();
+    if let Some(group) = group {
+        provider.kx_groups = vec![group];
+    }
+    provider
+}
+
+fn outcome<T>(result: std::io::Result<TlsStream<T>>) -> Result<HandshakeOutcome> {
+    match result {
+        Ok(stream) => {
+            let (_, conn) = stream.get_ref();
+            Ok(Ok((
+                conn.protocol_version().expect("no protocol version"),
+                conn.negotiated_key_exchange_group()
+                    .expect("no kx group")
+                    .name(),
+            )))
+        }
+        Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<RustlsError>()) {
+            Some(tls_error) => Ok(Err(tls_error.clone())),
+            None => Err(eyre::eyre!("handshake failed without a TLS error: {e}")),
+        },
+    }
+}
+
+/// Mutual-TLS handshake from a standalone rustls client to `addr`. Fails the
+/// test on timeout or on a non-TLS I/O error.
+async fn raw_client_handshake(
+    addr: SocketAddr,
+    certs: &cert_utils::CertificateBundle,
+    version: &'static SupportedProtocolVersion,
+    group: Option<&'static dyn SupportedKxGroup>,
+) -> Result<HandshakeOutcome> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(
+        certs.ca_cert_pem.as_bytes(),
+    )?)?;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider_with_group(group)))
+        .with_protocol_versions(&[version])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from_pem_slice(
+                certs.client_cert_pem.as_bytes(),
+            )?],
+            PrivateKeyDer::from_pem_slice(certs.client_key_pem.as_bytes())?,
+        )?;
+    let tcp_stream = TcpStream::connect(addr).await?;
+    let result = timeout(
+        Duration::from_secs(5),
+        TlsConnector::from(Arc::new(config)).connect("localhost".try_into()?, tcp_stream),
+    )
+    .await?;
+    outcome(result.map(TlsStream::from))
+}
+
+/// Runs a standalone mutual-TLS server with the given version/group policy,
+/// has an MPC party (built with the hybrid provider when `restricted`, else
+/// with `build_network_handle`) dial it, and returns the server-side outcome
+/// of the first TLS handshake. Fails the test on timeout.
+async fn dial_fake_peer(
+    source: TlsSource,
+    restricted: bool,
+    version: &'static SupportedProtocolVersion,
+    group: Option<&'static dyn SupportedKxGroup>,
+) -> Result<HandshakeOutcome> {
+    let setup = cert_utils::get_client_server_setup().await?;
+    let certs = &setup.certs;
+    let provider = Arc::new(provider_with_group(group));
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(
+        certs.ca_cert_pem.as_bytes(),
+    )?)?;
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[version])?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(
+                certs.server_cert_pem.as_bytes(),
+            )?],
+            PrivateKeyDer::from_pem_slice(certs.server_key_pem.as_bytes())?,
+        )?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let fake_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let fake_peer_addr = format!("localhost:{}", fake_peer.local_addr()?.port());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let fake_peer_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = fake_peer.accept().await {
+            let result = acceptor.accept(stream).await;
+            let _ = tx.send(outcome(result.map(TlsStream::from)));
+        }
+    });
+
+    // Identities are alice/bob/charlie and the greater identity dials, so
+    // party 2 (charlie) opens the outbound connections to both peers.
+    let shutdown = CancellationToken::new();
+    let _shutdown_guard = shutdown.clone().drop_guard();
+    let args = mpc_args(
+        2,
+        vec![setup.addr.to_string(); 3],
+        vec![fake_peer_addr; 3],
+        Some(mpc_peer_tls_config(source, certs)),
+    );
+    let mut handle = if restricted {
+        build_network_handle_with_tls_provider(args, shutdown.clone(), hybrid_provider()).await?
+    } else {
+        build_network_handle(args, shutdown.clone()).await?
+    };
+    let dial_task = tokio::spawn(async move {
+        let _ = handle.make_network_sessions().await;
+    });
+
+    let result = timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .expect("fake peer stopped before completing a handshake");
+    dial_task.abort();
+    fake_peer_task.abort();
+    result
+}
+
+fn mpc_args(
+    party_index: usize,
+    addresses: Vec<String>,
+    outbound_addresses: Vec<String>,
+    tls: Option<TlsConfig>,
+) -> NetworkHandleArgs {
+    NetworkHandleArgs {
+        party_index,
+        addresses,
+        outbound_addresses,
+        connection_parallelism: 1,
+        request_parallelism: 1,
+        sessions_per_request: 1,
+        tls,
+    }
+}
+
+/// Mutual TLS config for an MPC party, using the generated server identity
+/// and the CA as every peer's root.
+fn mpc_peer_tls_config(source: TlsSource, certs: &cert_utils::CertificateBundle) -> TlsConfig {
+    party_tls_config(source, certs, [certs; 3])
+}
+
+/// Mutual TLS config presenting `leaf`'s server identity, with `roots[j]`'s CA
+/// as party `j`'s root.
+fn party_tls_config(
+    source: TlsSource,
+    leaf: &cert_utils::CertificateBundle,
+    roots: [&cert_utils::CertificateBundle; 3],
+) -> TlsConfig {
+    match source {
+        TlsSource::File => TlsConfig {
+            source,
+            private_key: Some(leaf.server_key_path.clone()),
+            private_key_pem: None,
+            leaf_cert: Some(leaf.server_cert_path.clone()),
+            root_certs: roots.iter().map(|r| r.ca_cert_path.clone()).collect(),
+        },
+        TlsSource::Pem => TlsConfig {
+            source,
+            private_key: None,
+            private_key_pem: Some(leaf.server_key_pem.clone().into()),
+            leaf_cert: Some(leaf.server_cert_pem.clone()),
+            root_certs: roots.iter().map(|r| r.ca_cert_pem.clone()).collect(),
+        },
+    }
+}
 
 /// Test utilities for certificate generation
 mod cert_utils {
