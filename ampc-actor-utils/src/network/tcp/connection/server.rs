@@ -113,10 +113,10 @@ impl TlsServer {
                     .map_err(|e| TlsError::CertificateError(e.to_string()))
                     .map_err(SetupError::from)?;
                 let key = PrivateKeyDer::from_pem_slice(key_pem.expose_secret().as_bytes())
-                    .map_err(|e| TlsError::PrivateKeyError(e.to_string()))
+                    .map_err(|_| TlsError::PrivateKeyError("Invalid PEM private key".into()))
                     .map_err(SetupError::from)?;
 
-                ServerConfig::builder()
+                builder
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -132,7 +132,7 @@ impl TlsServer {
                     .map_err(|e| TlsError::CertificateError(e.to_string()))
                     .map_err(SetupError::from)?;
                 let key = PrivateKeyDer::from_pem_slice(key_pem.expose_secret().as_bytes())
-                    .map_err(|e| TlsError::PrivateKeyError(e.to_string()))
+                    .map_err(|_| TlsError::PrivateKeyError("Invalid PEM private key".into()))
                     .map_err(SetupError::from)?;
 
                 let mut root_cert_store = RootCertStore::empty();
@@ -147,12 +147,14 @@ impl TlsServer {
                             .map_err(SetupError::from)?;
                     }
                 }
-                let client_verifier =
-                    WebPkiClientVerifier::builder(<Arc<RootCertStore>>::from(root_cert_store))
-                        .build()
-                        .map_err(|e| TlsError::ConfigError(e.to_string()))
-                        .map_err(SetupError::from)?;
-                ServerConfig::builder()
+                let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(root_cert_store),
+                    builder.crypto_provider().clone(),
+                )
+                .build()
+                .map_err(|e| TlsError::ConfigError(e.to_string()))
+                .map_err(SetupError::from)?;
+                builder
                     .with_client_cert_verifier(client_verifier)
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))

@@ -80,9 +80,7 @@ impl TlsClient {
                             .map_err(|e| TlsError::CertificateValidation(e.to_string()))?;
                     }
                 }
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+                builder.with_root_certificates(roots).with_no_client_auth()
             }
             TlsClientConfig::MutualPem {
                 root_certs_pem,
@@ -101,8 +99,8 @@ impl TlsClient {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| TlsError::CertificateError(e.to_string()))?;
                 let key = PrivateKeyDer::from_pem_slice(key_pem.expose_secret().as_bytes())
-                    .map_err(|e| TlsError::PrivateKeyError(e.to_string()))?;
-                ClientConfig::builder()
+                    .map_err(|_| TlsError::PrivateKeyError("Invalid PEM private key".into()))?;
+                builder
                     .with_root_certificates(roots)
                     .with_client_auth_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))?
